@@ -66,9 +66,9 @@ async function getWallet(req, res) {
           acquisition_mode: config.acquisitionMode,
           generation_cost: config.generationCost,
           price_per_credit: config.pricePerCredit,
-          razorpay_enabled: config.razorpayEnabled,
+          razorpay_enabled: config.acquisitionMode === "REQUEST_ONLY" ? false : config.razorpayEnabled,
           razorpay_configured: config.razorpayConfigured,
-          razorpay_test_mode: config.razorpayTestMode,
+          razorpay_test_mode: config.acquisitionMode === "REQUEST_ONLY" ? false : config.razorpayTestMode,
           request_min_amount: config.requestMinAmount,
           request_max_amount: config.requestMaxAmount,
           request_default_amount: config.requestDefaultAmount,
@@ -189,9 +189,9 @@ async function getAdminOverview(req, res) {
           initial_credits: config.initialCredits,
           generation_cost: config.generationCost,
           price_per_credit: config.pricePerCredit,
-          razorpay_enabled: config.razorpayEnabled,
+          razorpay_enabled: config.acquisitionMode === "REQUEST_ONLY" ? false : config.razorpayEnabled,
           razorpay_configured: config.razorpayConfigured,
-          razorpay_test_mode: config.razorpayTestMode,
+          razorpay_test_mode: config.acquisitionMode === "REQUEST_ONLY" ? false : config.razorpayTestMode,
           credit_pool_balance: poolBalance,
           request_min_amount: config.requestMinAmount,
           request_max_amount: config.requestMaxAmount,
@@ -203,6 +203,39 @@ async function getAdminOverview(req, res) {
   } catch (error) {
     console.error("[Credits] getAdminOverview error:", error);
     return res.status(500).json({ success: false, message: "Unable to load credit management data" });
+  } finally {
+    if (connection) connection.release();
+  }
+}
+
+async function getAdminNotifications(req, res) {
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    const config = await getCreditConfiguration(connection);
+    const poolBalance = await getCreditPool(connection);
+    const [requestRows] = await connection.query(
+      `SELECT r.request_id, r.faculty_id, r.requested_amount AS amount, r.reason,
+              r.status, r.created_at, f.employee_code, f.full_name, f.email
+       FROM credit_requests r
+       JOIN faculty f ON f.faculty_id = r.faculty_id
+       WHERE r.status = 'PENDING'
+       ORDER BY r.created_at DESC, r.request_id DESC
+       LIMIT 50`,
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        pending_count: requestRows.length,
+        acquisition_mode: config.acquisitionMode,
+        credit_pool_balance: poolBalance,
+        notifications: requestRows,
+      },
+    });
+  } catch (error) {
+    console.error("[Credits] getAdminNotifications error:", error);
+    return res.status(500).json({ success: false, message: "Unable to load admin credit notifications" });
   } finally {
     if (connection) connection.release();
   }
@@ -222,6 +255,7 @@ async function updateSettings(req, res) {
     ? 0
     : Number(price_per_credit);
   const supportedModes = ["REQUEST_ONLY", "PAY_ONLY", "REQUEST_OR_PAY"];
+  const effectiveRazorpayEnabled = acquisition_mode === "REQUEST_ONLY" ? false : razorpayEnabled;
 
   if (
     !supportedModes.includes(acquisition_mode) ||
@@ -242,13 +276,13 @@ async function updateSettings(req, res) {
       message: "Provide a supported acquisition mode, valid credit amounts, and a non-negative price per credit",
     });
   }
-  if (razorpayEnabled && !isConfigured()) {
+  if (effectiveRazorpayEnabled && !isConfigured()) {
     return res.status(400).json({
       success: false,
       message: "Configure Razorpay credentials in the backend environment before enabling payments",
     });
   }
-  if (acquisition_mode === "PAY_ONLY" && (!razorpayEnabled || parsedPrice <= 0)) {
+  if (acquisition_mode === "PAY_ONLY" && (!effectiveRazorpayEnabled || parsedPrice <= 0)) {
     return res.status(400).json({
       success: false,
       message: "Pay-only mode requires Razorpay to be enabled and a positive price per credit",
@@ -262,8 +296,8 @@ async function updateSettings(req, res) {
     const settings = [
       ["INITIAL_CREDITS", String(initialCredits)],
       ["AI_GENERATION_COST", String(generationCost)],
-      ["PRICE_PER_CREDIT", parsedPrice.toFixed(2)],
-      ["RAZORPAY_ENABLED", razorpayEnabled ? "1" : "0"],
+      ["PRICE_PER_CREDIT", acquisition_mode === "REQUEST_ONLY" ? "0.00" : parsedPrice.toFixed(2)],
+      ["RAZORPAY_ENABLED", effectiveRazorpayEnabled ? "1" : "0"],
     ];
     for (const [key, value] of settings) {
       await connection.query(
@@ -864,24 +898,27 @@ async function grantCredits(req, res) {
       "SELECT balance, held FROM credit_wallets WHERE wallet_id = ? FOR UPDATE",
       [wallet.wallet_id],
     );
+    const config = await getCreditConfiguration(connection);
     const newBalance = Number(walletRows[0].balance) + amount;
     if (newBalance > MAX_CREDIT_AMOUNT) {
       await connection.rollback();
       return res.status(400).json({ success: false, message: "Credit balance exceeds the supported maximum" });
     }
-    const allocation = await allocateFromCreditPool(connection, {
-      amount,
-      actorId: req.user.user_id,
-      reason,
-      referenceId: `grant:${crypto.randomUUID()}`,
-    });
-    if (allocation.insufficient) {
-      await connection.rollback();
-      return res.status(409).json({
-        success: false,
-        code: "CREDIT_POOL_INSUFFICIENT",
-        message: `Only ${allocation.balance} paid credits are available to distribute. Purchase credits for the pool first.`,
+    if (config.acquisitionMode !== "REQUEST_ONLY") {
+      const allocation = await allocateFromCreditPool(connection, {
+        amount,
+        actorId: req.user.user_id,
+        reason,
+        referenceId: `grant:${crypto.randomUUID()}`,
       });
+      if (allocation.insufficient) {
+        await connection.rollback();
+        return res.status(409).json({
+          success: false,
+          code: "CREDIT_POOL_INSUFFICIENT",
+          message: `Only ${allocation.balance} paid credits are available to distribute. Purchase credits for the pool first.`,
+        });
+      }
     }
     await connection.query(
       `UPDATE credit_wallets
@@ -978,25 +1015,28 @@ async function decideCreditRequest(req, res) {
         "SELECT balance, held FROM credit_wallets WHERE wallet_id = ? FOR UPDATE",
         [wallet.wallet_id],
       );
+      const config = await getCreditConfiguration(connection);
       const approvedAmount = Number(request.requested_amount);
       const newBalance = Number(walletRows[0].balance) + approvedAmount;
       if (newBalance > MAX_CREDIT_AMOUNT) {
         await connection.rollback();
         return res.status(400).json({ success: false, message: "Credit balance exceeds the supported maximum" });
       }
-      const allocation = await allocateFromCreditPool(connection, {
-        amount: approvedAmount,
-        actorId: req.user.user_id,
-        reason: `Approved credit request #${requestId}`,
-        referenceId: `request:${requestId}`,
-      });
-      if (allocation.insufficient) {
-        await connection.rollback();
-        return res.status(409).json({
-          success: false,
-          code: "CREDIT_POOL_INSUFFICIENT",
-          message: `Only ${allocation.balance} paid credits are available. Purchase credits for the pool before approving this request.`,
+      if (config.acquisitionMode !== "REQUEST_ONLY") {
+        const allocation = await allocateFromCreditPool(connection, {
+          amount: approvedAmount,
+          actorId: req.user.user_id,
+          reason: `Approved credit request #${requestId}`,
+          referenceId: `request:${requestId}`,
         });
+        if (allocation.insufficient) {
+          await connection.rollback();
+          return res.status(409).json({
+            success: false,
+            code: "CREDIT_POOL_INSUFFICIENT",
+            message: `Only ${allocation.balance} paid credits are available. Purchase credits for the pool before approving this request.`,
+          });
+        }
       }
       await connection.query(
         `UPDATE credit_wallets
@@ -1056,6 +1096,7 @@ module.exports = {
   createCreditRequest,
   acknowledgeCredits,
   getAdminOverview,
+  getAdminNotifications,
   updateSettings,
   createCreditPaymentOrder,
   verifyCreditPayment,

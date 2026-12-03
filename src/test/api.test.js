@@ -5033,6 +5033,11 @@ test("Faculty Quiz Credits: Requests, Admin Decisions, Grants, and Access Contro
     "DELETE FROM credit_requests WHERE faculty_id = ? AND reason LIKE ?",
     [facultyId, `${marker}%`],
   );
+  // Also clean up any other pending requests for this faculty (unique constraint on pending_key)
+  await pool.query(
+    "DELETE FROM credit_requests WHERE faculty_id = ? AND status = 'PENDING'",
+    [facultyId],
+  );
   const [walletRows] = await pool.query(
     `SELECT wallet_id, balance, held, version, last_activity_at
      FROM credit_wallets WHERE faculty_id = ?`,
@@ -5359,10 +5364,12 @@ test("Faculty Quiz Credits: Requests, Admin Decisions, Grants, and Access Contro
       "DELETE FROM credit_ledger WHERE wallet_id = ? AND reason = ?",
       [originalWallet.wallet_id, marker],
     );
-    await pool.query(
-      "DELETE FROM credit_pool_ledger WHERE idempotency_key LIKE 'POOL_ALLOCATION:request:%' AND reference_id IN (?)",
-      [requestIds.map((id) => `request:${id}`)],
-    );
+    if (requestIds.length > 0) {
+      await pool.query(
+        "DELETE FROM credit_pool_ledger WHERE idempotency_key LIKE 'POOL_ALLOCATION:request:%' AND reference_id IN (?)",
+        [requestIds.map((id) => `request:${id}`)],
+      );
+    }
     await pool.query(
       "DELETE FROM credit_pool_ledger WHERE reason = ?",
       [marker],

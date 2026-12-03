@@ -37,6 +37,11 @@ router.get(
   authorizeRoles("ADMIN"),
   creditsController.getAdminOverview,
 );
+router.get(
+  "/admin/notifications",
+  authorizeRoles("ADMIN"),
+  creditsController.getAdminNotifications,
+);
 router.put(
   "/admin/settings",
   authorizeRoles("ADMIN"),
