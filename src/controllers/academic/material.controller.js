@@ -10,6 +10,23 @@ const {
   isFacultyAuthorizedForSubject,
 } = require("../../middleware/academicAuth");
 
+function getSigningSecret() {
+  if (!process.env.JWT_SECRET) {
+    throw new Error("JWT_SECRET is not configured");
+  }
+  return process.env.JWT_SECRET;
+}
+
+function isPathInsideStorage(filePath) {
+  const relativePath = path.relative(path.resolve(STORAGE_DIR), path.resolve(filePath));
+  return (
+    relativePath !== "" &&
+    relativePath !== ".." &&
+    !relativePath.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relativePath)
+  );
+}
+
 /**
  * GET /api/v1/academic/topics/:id/materials
  */
@@ -17,6 +34,25 @@ async function getTopicMaterials(req, res) {
   try {
     const topicId = req.params.id;
     const user = req.user;
+
+    if (user.role === "STUDENT" || user.role === "FACULTY") {
+      const [topicRows] = await pool.query(
+        "SELECT subject_id FROM academic_topics WHERE topic_id = ?",
+        [topicId],
+      );
+      if (topicRows.length > 0) {
+        const subjectId = topicRows[0].subject_id;
+        const authorized = user.role === "STUDENT"
+          ? await isStudentEnrolledInSubject(user.student_id, subjectId)
+          : await isFacultyAuthorizedForSubject(user.faculty_id, subjectId);
+        if (!authorized) {
+          return res.status(403).json({
+            success: false,
+            message: "Access denied. You are not authorized for this subject.",
+          });
+        }
+      }
+    }
 
     let sql = `
       SELECT m.*,
@@ -133,9 +169,23 @@ async function createMaterial(req, res) {
         fileSize = uploadedFile.size;
         virusScanStatus = uploadedFile.virus_scan_status || "CLEAN";
       } else if (req.body.file_ref) {
-        fileRef = req.body.file_ref;
+        const resolvedFileRef = path.resolve(req.body.file_ref);
+        if (!isPathInsideStorage(resolvedFileRef) || !fs.existsSync(resolvedFileRef)) {
+          return res.status(400).json({
+            success: false,
+            message: "The material file must already exist inside the private materials directory",
+          });
+        }
+        const fileStats = fs.statSync(resolvedFileRef);
+        if (!fileStats.isFile()) {
+          return res.status(400).json({
+            success: false,
+            message: "The material file must already exist inside the private materials directory",
+          });
+        }
+        fileRef = resolvedFileRef;
         mimeType = req.body.mime_type || "application/octet-stream";
-        fileSize = req.body.file_size || 0;
+        fileSize = fileStats.size;
       }
     } else if (type === "Link") {
       fileRef = link_url || req.body.file_ref || "";
@@ -262,6 +312,26 @@ async function getMaterialById(req, res) {
     // If student, check if material is published
     if (user.role === "STUDENT" && material.status !== "Published") {
       return res.status(403).json({ success: false, message: "Material is not yet published" });
+    }
+
+    if (user.role === "STUDENT") {
+      const enrolled = await isStudentEnrolledInSubject(user.student_id, material.subject_id);
+      if (!enrolled) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You are not enrolled in this subject.",
+        });
+      }
+    }
+
+    if (user.role === "FACULTY") {
+      const authorized = await isFacultyAuthorizedForSubject(user.faculty_id, material.subject_id);
+      if (!authorized) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You are not assigned to or authorized for this subject.",
+        });
+      }
     }
 
     const [versions] = await pool.query(
@@ -580,7 +650,7 @@ async function generateSignedDownloadUrl(req, res) {
       }
     }
 
-    const secret = process.env.JWT_SECRET || "smart-campus-jwt-secret-key-2026";
+    const secret = getSigningSecret();
     const expires = Date.now() + 5 * 60 * 1000; // 5 minutes
     const signature = crypto
       .createHmac("sha256", secret)
@@ -626,7 +696,7 @@ async function downloadMaterial(req, res) {
         });
       }
 
-      const secret = process.env.JWT_SECRET || "smart-campus-jwt-secret-key-2026";
+      const secret = getSigningSecret();
       const expectedSignature = crypto
         .createHmac("sha256", secret)
         .update(`${materialId}:${user_id}:${expires}`)
@@ -696,13 +766,22 @@ async function downloadMaterial(req, res) {
       }
     }
 
+    if (user.role === "FACULTY") {
+      const authorized = await isFacultyAuthorizedForSubject(user.faculty_id, mat.subject_id);
+      if (!authorized) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You are not assigned to or authorized for this subject.",
+        });
+      }
+    }
+
     if (!mat.file_ref) {
       return res.status(400).json({ success: false, message: "Material does not have an associated file" });
     }
 
     const resolvedPath = path.resolve(mat.file_ref);
-    // Security check: ensure resolvedPath is within STORAGE_DIR
-    if (!resolvedPath.startsWith(STORAGE_DIR) && !fs.existsSync(resolvedPath)) {
+    if (!isPathInsideStorage(resolvedPath)) {
       return res.status(403).json({ success: false, message: "Access to the requested file path is restricted" });
     }
 
@@ -799,5 +878,6 @@ module.exports = {
   downloadMaterial,
   generateSignedDownloadUrl,
   reorderMaterials,
+  isPathInsideStorage,
 };
 

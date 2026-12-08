@@ -6,8 +6,6 @@ const pool = require("../config/mysql");
 
 const login = async (req, res) => {
   try {
-    console.log("LOGIN BODY:", req.body);
-
     const { username, password } = req.body || {};
 
     if (!username || !password) {

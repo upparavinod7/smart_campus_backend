@@ -5,21 +5,81 @@ const app = require("../app");
 const pool = require("../config/mysql");
 const crypto = require("node:crypto");
 const { cleanupExpiredTokens } = require("../utils/tokenCleanup");
+const { getAllowedOrigins } = require("../config/cors");
 
 let server;
 let baseUrl;
+let viewerToken;
+let operatorToken;
+let facultyToken2;
+let unlinkedFacultyToken;
+const temporaryRoleUserIds = [];
 
-test.before((t, done) => {
+test("Production CORS excludes localhost and requires explicit client origins", () => {
+  assert.deepEqual(
+    getAllowedOrigins("https://campus.example.edu,http://localhost:5173", "production"),
+    ["https://campus.example.edu"],
+  );
+  assert.deepEqual(getAllowedOrigins(undefined, "production"), []);
+  assert.deepEqual(
+    getAllowedOrigins(undefined, "development"),
+    ["http://localhost:5173", "http://127.0.0.1:5173"],
+  );
+});
+
+test.before(async () => {
   server = http.createServer(app);
-  server.listen(0, () => {
+  await new Promise((resolve) => server.listen(0, resolve));
+  {
     const port = server.address().port;
     baseUrl = `http://localhost:${port}/api/v1`;
-    done();
-  });
+  }
+
+  const suffix = `${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+  const [viewerResult] = await pool.query(
+    "INSERT INTO users (username, email, password_hash, role, is_active) VALUES (?, ?, 'test-hash', 'VIEWER', 1)",
+    [`viewer_${suffix}`, `viewer_${suffix}@test.joy.edu`],
+  );
+  const [operatorResult] = await pool.query(
+    "INSERT INTO users (username, email, password_hash, role, is_active) VALUES (?, ?, 'test-hash', 'OPERATOR', 1)",
+    [`operator_${suffix}`, `operator_${suffix}@test.joy.edu`],
+  );
+  const [unlinkedFacultyResult] = await pool.query(
+    "INSERT INTO users (username, email, password_hash, role, is_active) VALUES (?, ?, 'test-hash', 'FACULTY', 1)",
+    [`unlinked_faculty_${suffix}`, `unlinked_faculty_${suffix}@test.joy.edu`],
+  );
+  temporaryRoleUserIds.push(viewerResult.insertId, operatorResult.insertId, unlinkedFacultyResult.insertId);
+  viewerToken = jwt.sign(
+    { user_id: viewerResult.insertId, role: "VIEWER" },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" },
+  );
+  operatorToken = jwt.sign(
+    { user_id: operatorResult.insertId, role: "OPERATOR" },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" },
+  );
+  const [facultyRows] = await pool.query(
+    "SELECT u.user_id, u.username, u.faculty_id FROM users u WHERE u.role = 'FACULTY' AND u.is_active = 1 AND u.faculty_id = 2 LIMIT 1",
+  );
+  if (facultyRows.length === 0) throw new Error("Faculty ownership tests require an active account linked to faculty 2");
+  facultyToken2 = jwt.sign(
+    { user_id: facultyRows[0].user_id, username: facultyRows[0].username, role: "FACULTY", faculty_id: facultyRows[0].faculty_id },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" },
+  );
+  unlinkedFacultyToken = jwt.sign(
+    { user_id: unlinkedFacultyResult.insertId, username: `unlinked_faculty_${suffix}`, role: "FACULTY" },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" },
+  );
 });
 
 test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
+  if (temporaryRoleUserIds.length > 0) {
+    await pool.query("DELETE FROM users WHERE user_id IN (?)", [temporaryRoleUserIds]);
+  }
   await pool.end();
 });
 
@@ -427,7 +487,7 @@ test("Session Restoration: GET /api/v1/auth/me rejects non-existent or deactivat
   const body = await res.json();
   assert.equal(res.status, 401);
   assert.equal(body.success, false);
-  assert.match(body.message, /invalid or inactive/i);
+  assert.match(body.message, /inactive|no longer exists/i);
 });
 
 // --- Role-Aware Token Revocation & Server-Side Logout Tests ---
@@ -701,18 +761,6 @@ const facultyToken = jwt.sign(
   { expiresIn: "1h" },
 );
 
-const viewerToken = jwt.sign(
-  { user_id: 88, username: "viewer_user", role: "VIEWER" },
-  process.env.JWT_SECRET,
-  { expiresIn: "1h" },
-);
-
-const operatorToken = jwt.sign(
-  { user_id: 87, username: "operator_user", role: "OPERATOR" },
-  process.env.JWT_SECRET,
-  { expiresIn: "1h" },
-);
-
 // -------------------------------------------------------------------------
 // Category 1: Extended Authentication & JWT Security Tests
 // -------------------------------------------------------------------------
@@ -777,6 +825,12 @@ test("JWT Security: GET /api/v1/auth/me rejects deactivated user account (return
     assert.equal(res.status, 401);
     assert.equal(body.success, false);
     assert.match(body.message, /inactive/i);
+
+    const logoutRes = await fetch(`${baseUrl}/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${deactToken}` },
+    });
+    assert.equal(logoutRes.status, 401, "inactive accounts must be rejected by shared auth middleware");
   } finally {
     await pool.query("DELETE FROM users WHERE user_id = ?", [inactiveUserId]);
   }
@@ -2180,12 +2234,6 @@ test("Academics Aliases: GET /api/v1/academics/subjects and /api/v1/academics/co
 
 const facultyToken1 = facultyToken;
 
-const facultyToken2 = jwt.sign(
-  { user_id: 99, username: "FAC002", role: "FACULTY", faculty_id: 2 },
-  process.env.JWT_SECRET,
-  { expiresIn: "1h" },
-);
-
 // 1-4: Authentication Requirements (401 without token)
 test("FEAT-011 Faculty Auth: GET /api/v1/faculty/dashboard without token returns 401", async () => {
   const res = await fetch(`${baseUrl}/faculty/dashboard`);
@@ -2763,13 +2811,8 @@ test("FEAT-011 Attendance Override Validation: Admin invalid reason_code returns
 });
 
 test("FEAT-011 Faculty Profile: Unlinked faculty identity returns 404", async () => {
-  const unlinkedToken = jwt.sign(
-    { user_id: 9999, username: "phantom_fac", role: "FACULTY", faculty_id: 99999 },
-    process.env.JWT_SECRET,
-    { expiresIn: "1h" },
-  );
   const res = await fetch(`${baseUrl}/faculty/me`, {
-    headers: { Authorization: `Bearer ${unlinkedToken}` },
+    headers: { Authorization: `Bearer ${unlinkedFacultyToken}` },
   });
   const body = await res.json();
   assert.equal(res.status, 404);

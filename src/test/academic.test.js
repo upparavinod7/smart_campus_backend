@@ -3,9 +3,16 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const path = require("node:path");
 const fs = require("node:fs");
+const crypto = require("node:crypto");
+const jwt = require("jsonwebtoken");
 const app = require("../app");
 const pool = require("../config/mysql");
 const { logAcademicEvent } = require("../utils/academicLedger");
+const {
+  isFacultyAuthorizedForSubject,
+  isStudentEnrolledInSubject,
+} = require("../middleware/academicAuth");
+const { isPathInsideStorage } = require("../controllers/academic/material.controller");
 
 let server;
 let baseUrl;
@@ -21,6 +28,13 @@ let testQuestionId;
 let testAttemptId;
 let facultyId;
 let studentUserId;
+
+test("Academic material downloads remain within private storage", () => {
+  const storageDir = path.resolve(__dirname, "../../storage/materials");
+  assert.equal(isPathInsideStorage(path.join(storageDir, "course.pdf")), true);
+  assert.equal(isPathInsideStorage(storageDir), false);
+  assert.equal(isPathInsideStorage(path.resolve(__dirname, "../controllers/auth.controller.js")), false);
+});
 
 test.before(async () => {
   await new Promise((resolve) => {
@@ -1094,6 +1108,115 @@ test("Short-Lived HMAC-Signed Material Download URLs (AC-SEC-01)", async () => {
     fs.unlinkSync(testFilePath);
   }
   await pool.query("DELETE FROM academic_materials WHERE material_id = ?", [signedMatId]);
+});
+
+test("Material downloads enforce faculty assignment and storage confinement", async () => {
+  const testStorageDir = path.resolve(__dirname, "../../storage/materials");
+  if (!fs.existsSync(testStorageDir)) {
+    fs.mkdirSync(testStorageDir, { recursive: true });
+  }
+  const testFilePath = path.join(testStorageDir, `access_test_${Date.now()}.txt`);
+  fs.writeFileSync(testFilePath, "PRIVATE_MATERIAL");
+
+  const [unassignedFacultyRows] = await pool.query(
+    `SELECT u.user_id, u.username, f.faculty_id
+     FROM users u
+     JOIN faculty f ON f.faculty_id = u.faculty_id
+     WHERE u.role = 'FACULTY' AND u.is_active = 1 AND f.is_active = 1`,
+  );
+  let unassignedFaculty;
+  for (const candidate of unassignedFacultyRows) {
+    if (!(await isFacultyAuthorizedForSubject(candidate.faculty_id, testSubjectId))) {
+      unassignedFaculty = candidate;
+      break;
+    }
+  }
+  assert.ok(unassignedFaculty, "test data must include a faculty member outside the test subject");
+
+  const [unenrolledStudentRows] = await pool.query(
+    `SELECT u.user_id, u.username, s.student_id
+     FROM users u
+     JOIN students s ON s.student_id = u.student_id
+     WHERE u.role = 'STUDENT' AND u.is_active = 1 AND s.status = 'ACTIVE'`,
+  );
+  let unenrolledStudent;
+  for (const candidate of unenrolledStudentRows) {
+    if (!(await isStudentEnrolledInSubject(candidate.student_id, testSubjectId))) {
+      unenrolledStudent = candidate;
+      break;
+    }
+  }
+  assert.ok(unenrolledStudent, "test data must include a student outside the test subject");
+
+  const [insertMat] = await pool.query(
+    `INSERT INTO academic_materials
+      (topic_id, type, title, description, file_ref, version, status, mime_type, file_size, created_by)
+     VALUES (?, 'PDF', 'Download Access Test', 'Access regression test', ?, 1, 'Published', 'text/plain', 15, ?)`,
+    [testTopicId, testFilePath, facultyId],
+  );
+  const materialId = insertMat.insertId;
+
+  try {
+    const studentToken = jwt.sign(
+      {
+        jti: crypto.randomUUID(),
+        user_id: unenrolledStudent.user_id,
+        username: unenrolledStudent.username,
+        role: "STUDENT",
+        student_id: unenrolledStudent.student_id,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "1h" },
+    );
+    const unauthorizedTopicRes = await fetch(`${baseUrl}/academic/topics/${testTopicId}/materials`, {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    assert.equal(unauthorizedTopicRes.status, 403);
+    const unauthorizedMaterialRes = await fetch(`${baseUrl}/academic/materials/${materialId}`, {
+      headers: { Authorization: `Bearer ${studentToken}` },
+    });
+    assert.equal(unauthorizedMaterialRes.status, 403);
+
+    const facultyToken = jwt.sign(
+      {
+        jti: crypto.randomUUID(),
+        user_id: unassignedFaculty.user_id,
+        username: unassignedFaculty.username,
+        role: "FACULTY",
+        faculty_id: unassignedFaculty.faculty_id,
+      },
+      process.env.JWT_SECRET,
+      { expiresIn: "1h" },
+    );
+    const unauthorizedRes = await fetch(`${baseUrl}/academic/materials/${materialId}/download`, {
+      headers: { Authorization: `Bearer ${facultyToken}` },
+    });
+    assert.equal(unauthorizedRes.status, 403);
+
+    const outsidePath = path.resolve(__dirname, "../controllers/auth.controller.js");
+    await pool.query("UPDATE academic_materials SET file_ref = ? WHERE material_id = ?", [outsidePath, materialId]);
+    const outsidePathRes = await fetch(`${baseUrl}/academic/materials/${materialId}/download`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(outsidePathRes.status, 403);
+
+    const createWithOutsidePathRes = await fetch(`${baseUrl}/academic/topics/${testTopicId}/materials`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "Invalid External File Path",
+        type: "PDF",
+        file_ref: outsidePath,
+      }),
+    });
+    assert.equal(createWithOutsidePathRes.status, 400);
+  } finally {
+    await pool.query("DELETE FROM academic_materials WHERE material_id = ?", [materialId]);
+    if (fs.existsSync(testFilePath)) fs.unlinkSync(testFilePath);
+  }
 });
 
 test("Material Version Snapshots on Published Content Edits (AC-MAT-02)", async () => {

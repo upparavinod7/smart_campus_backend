@@ -4,13 +4,11 @@ const helmet = require("helmet");
 const path = require("path");
 
 const apiRoutes = require("./routes/index");
+const { getAllowedOrigins } = require("./config/cors");
 
 const app = express();
 
-const rawClientUrl = process.env.CLIENT_URL || "http://localhost:5173";
-const configuredOrigins = rawClientUrl.split(",").map((u) => u.trim().replace(/\/$/, ""));
-const defaultDevOrigins = ["http://localhost:5173", "http://127.0.0.1:5173"];
-const allowedOrigins = Array.from(new Set([...configuredOrigins, ...defaultDevOrigins]));
+const allowedOrigins = getAllowedOrigins(process.env.CLIENT_URL, process.env.NODE_ENV);
 
 app.use(helmet({
   crossOriginResourcePolicy: { policy: "cross-origin" },
@@ -58,11 +56,16 @@ app.use((req, res) => {
 
 // Global error handler returning standard JSON
 app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
   console.error("Unhandled error:", err);
   const status = err.status || err.statusCode || 500;
   return res.status(status).json({
     success: false,
-    message: err.message || "Internal server error",
+    message:
+      process.env.NODE_ENV === "production" && status >= 500
+        ? "Internal server error"
+        : err.message || "Internal server error",
   });
 });
 

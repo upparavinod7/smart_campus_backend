@@ -165,7 +165,8 @@ test("REQ-6: Student Directory Pagination and Semantic Search", async () => {
   assert.equal(intersection.length, 0, "No duplicate students between page 1 and page 2");
 
   // Search filter
-  const searchRes = await fetch(`${baseUrl}/students?search=Aarav`, {
+  const searchTerm = p1Json.data[0].full_name.split(/\s+/)[0];
+  const searchRes = await fetch(`${baseUrl}/students?search=${encodeURIComponent(searchTerm)}`, {
     headers: { Authorization: `Bearer ${adminToken}` },
   });
   assert.equal(searchRes.status, 200);
@@ -174,8 +175,8 @@ test("REQ-6: Student Directory Pagination and Semantic Search", async () => {
   for (const stu of searchJson.data) {
     const fullName = (stu.full_name || "").toLowerCase();
     assert.ok(
-      fullName.includes("aarav") ||
-      (stu.register_no && stu.register_no.toLowerCase().includes("aarav")),
+      fullName.includes(searchTerm.toLowerCase()) ||
+      (stu.register_no && stu.register_no.toLowerCase().includes(searchTerm.toLowerCase())),
       `Student ${stu.full_name} matches search`
     );
   }
